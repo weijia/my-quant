@@ -97,13 +97,13 @@ export function toMonitorGrid(raw) {
     profit: raw.profit ?? null,
     expiredTime: raw.expiredTime ?? null,
     // ===== 容量参数（券商 taskInfo.params / extra 经 GridStrategyService 派生）=====
-    // 卖出侧：qtyCanSell 当前可卖股数，maxQtyCanSell 建网格时设定的最大可卖股数
+    // 卖出侧：qtyCanSell 当前可卖股数；maxQtyCanSell 是建网格时的设定值，仅作展示
     qtyCanSell: raw.qtyCanSell ?? null,
     maxQtyCanSell: raw.maxQtyCanSell ?? null,
     quantityBuy: raw.quantityBuy ?? raw.quantity ?? null,
     quantitySell: raw.quantitySell ?? raw.quantity ?? null,
     // 资金侧：investedAmount = costFunds（可为负，表示卖出回笼已超过买入投入）
-    // remainingFund / availableToBuy 在油猴脚本里是同一个公式 max(0, maxFund - costFunds)
+    // availableToBuy / remainingFund = maxFund - costFunds，可为负（不做截断）
     maxFund: raw.maxFund ?? raw.totalAmount ?? null,
     investedAmount: raw.investedAmount ?? raw.costFunds ?? null,
     remainingFund: raw.remainingFund ?? null,
@@ -195,9 +195,12 @@ export function getGridPriceState(grid, price) {
 }
 
 // ===== 网格容量状态（可卖量 / 可用资金） =====
-// 价格破网之外，网格还会因为「券卖光」或「钱用光」而单边停摆；反过来，
-// 卖出回笼超过初始额度（costFunds 为负 → remainingFund > maxFund）、
-// 或可卖量超过建网格时设定的 maxQtyCanSell，也属于需要提示的越界状态。
+// 网格会因为「钱用光」或「券卖不动」而单边停摆，只保留两条判定：
+//  1) 买入侧「持仓超限」：可用资金 < 一格买入金额（每格数量 × 当前价）→ 仓位已打满，买不进下一格
+//  2) 卖出侧「卖空」：可卖量 < 一格数量 → 下一格卖不出
+// 不再比较 qtyCanSell 与 maxQtyCanSell：信用账户的可卖量含担保品，maxQtyCanSell 是建网格时的
+// 设定值，两者口径不同，比较会大面积误报（本地 27 张网格曾误报 17 条）。
+// 也不再提示「可用资金 > 总额度」：那是卖出回笼超过初始额度的正常状态，不是异常。
 // 券商字段见 GridStrategyService.js:492-552 与 http-interface.md 的 params/extra 说明。
 
 /** 宽松数值解析：兼容 "1,200" / "1200 股" / 数字字符串 */
@@ -225,16 +228,17 @@ export function getGridCapacityIssues(grid, price) {
   const qtyCanSell = toNumber(grid.qtyCanSell ?? grid.enableAmount)
   // 注意：gridAmount 在部分数据是「每格金额（元）」而非股数，不能当数量用
   const qtySell = toNumber(grid.quantitySell ?? grid.quantity)
-  const maxQtyCanSell = toNumber(grid.maxQtyCanSell)
   const qtyBuy = toNumber(grid.quantityBuy ?? grid.quantity)
   const maxFund = toNumber(grid.maxFund ?? grid.totalAmount)
   const invested = toNumber(grid.investedAmount ?? grid.costFunds)
   const current = toNumber(price ?? grid.nowPrice)
-  // 优先用现成的可用资金；缺失时按油猴脚本公式由 总额度 - 已投入 推导
+  // 优先用现成的可用资金；缺失时按 总额度 - 已投入 推导。
+  // 注意不能用 Math.max(0, …) 截断：可用资金允许为负（卖出回笼已超过初始额度时
+  // 已投入为负、可用资金会大于总额度），截断会让「不足一格买入」的判断失真。
   const fund = toNumber(grid.availableToBuy ?? grid.remainingFund)
-    ?? (maxFund !== null && invested !== null ? Math.max(0, maxFund - invested) : null)
+    ?? (maxFund !== null && invested !== null ? maxFund - invested : null)
 
-  // —— 卖出侧：下一格是否还卖得动 / 可卖量是否超过设定上限 ——
+  // —— 卖出侧：可卖量不足一格，下一格卖不出 ——
   if (qtyCanSell !== null && qtySell !== null && qtySell > 0 && qtyCanSell < qtySell) {
     const netPos = toNumber(grid.netPosition)
     // 油猴脚本用 `extra.qtyCanSell || 0` 赋值：详情接口未返回该字段时也会落成 0，
@@ -244,29 +248,17 @@ export function getGridCapacityIssues(grid, price) {
       uncertain ? '可卖待核' : '卖空',
       uncertain
         ? `可卖量为 0，但净持仓 ${netPos} 股：可能确实无券可卖，也可能是详情接口未返回该字段，请核对`
-        : `可卖 ${qtyCanSell} 股 < 每格卖出 ${qtySell} 股，下一格无法成交`)
-  }
-  if (qtyCanSell !== null && maxQtyCanSell !== null && maxQtyCanSell > 0
-      && qtyCanSell > maxQtyCanSell) {
-    pushIssue(issues, 'qty_overflow', '持仓超限',
-      `可卖 ${qtyCanSell} 股 > 设定最大可卖 ${maxQtyCanSell} 股`)
+        : `可卖 ${qtyCanSell} 股 < 每格 ${qtySell} 股，下一格无法成交`)
   }
 
-  // —— 买入侧：下一格是否还买得动 / 可用资金是否超过设定额度 ——
+  // —— 买入侧：可用资金不足一格买入金额，仓位已打满 ——
   const oneGridCost = qtyBuy !== null && qtyBuy > 0 && current !== null && current > 0
     ? qtyBuy * current
     : null
   if (fund !== null && oneGridCost !== null && fund < oneGridCost) {
-    pushIssue(issues, 'buy_exhausted', '买满',
-      `可用资金 ${fund.toFixed(0)} 元 < 一格买入约 ${oneGridCost.toFixed(0)} 元`
-      + `（${qtyBuy} 股 × ${current}）`)
-  }
-  if (fund !== null && maxFund !== null && maxFund > 0 && fund > maxFund) {
-    pushIssue(issues, 'fund_overflow', '额度超额',
-      `可用资金 ${fund.toFixed(0)} 元 > 设定总额度 ${maxFund.toFixed(0)} 元`
-      + (invested !== null && invested < 0
-        ? `（已投入 ${invested.toFixed(0)} 元为负，说明卖出回笼已超过初始额度）`
-        : ''))
+    pushIssue(issues, 'buy_exhausted', '持仓超限',
+      `可用资金 ${fund.toFixed(0)} 元 < 一格买入 ${oneGridCost.toFixed(0)} 元`
+      + `（${qtyBuy} 股 × ${current}），下一格买不进`)
   }
 
   return issues
@@ -281,7 +273,8 @@ export function getGridCapacityDetails(grid, price) {
   }
   show('净持仓', grid.netPosition, ' 股')
   show('可卖量', grid.qtyCanSell, ' 股')
-  show('最大可卖', grid.maxQtyCanSell, ' 股')
+  // maxQtyCanSell 是建网格时设定的上限，仅作展示，不参与告警判定
+  show('设定最大可卖', grid.maxQtyCanSell, ' 股')
   show('每格买/卖', grid.quantityBuy != null && grid.quantitySell != null
     ? `${grid.quantityBuy} / ${grid.quantitySell}` : (grid.quantityBuy ?? grid.quantitySell), ' 股')
   show('已投入', grid.investedAmount, ' 元')

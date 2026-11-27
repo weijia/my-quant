@@ -76,7 +76,7 @@ const priceText = computed(() => formatNumber(currentPrice.value, 2))
 const gridPriceState = computed(() => getGridPriceState(grid.value, currentPrice.value))
 
 /**
- * 容量异常：可卖量 / 可用资金耗尽或超出设定上限。
+ * 容量异常：可卖量不足一格（卖空）/ 可用资金不足一格买入（持仓超限）。
  * 与破网提示并列展示，明细放在 tooltip 里，避免把窄列塞满。
  */
 const gridIssues = computed(() => getGridCapacityIssues(grid.value, currentPrice.value))
