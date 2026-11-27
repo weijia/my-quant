@@ -44,6 +44,30 @@
               <polyline points="10 9 9 9 8 9"/>
             </svg>
           </button>
+          <button
+            @click="onDataUpdateClick"
+            class="btn btn-secondary update-check-btn"
+            :class="{ active: dataUpdateState === 'available', 'is-latest': dataUpdateState === 'latest' }"
+            :title="dataUpdateTitle"
+            :disabled="dataUpdateState === 'checking' || dataUpdateState === 'updating'"
+          >
+            <svg v-if="dataUpdateState === 'latest'" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/>
+              <polyline points="22 4 12 14.01 9 11.01"/>
+            </svg>
+            <svg v-else-if="dataUpdateState === 'checking' || dataUpdateState === 'updating'" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="spin-icon">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+              <path d="M3 3v5h5"/>
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>
+              <path d="M16 16h5v5"/>
+            </svg>
+            <svg v-else xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 13v8"/>
+              <path d="m8 17 4 4 4-4"/>
+              <path d="M4.5 14.5A4.5 4.5 0 0 1 6 5.6a6 6 0 0 1 11.7 1.4 4 4 0 0 1 .8 7.9"/>
+            </svg>
+            <span v-if="dataUpdateState === 'available'" class="update-dot" />
+          </button>
           <button @click="refreshAllHoldings" class="btn btn-secondary" :class="{ active: loadingDynamicHoldings }" title="刷新持仓" :disabled="loadingDynamicHoldings">
             <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
@@ -361,9 +385,96 @@ const refreshAllHoldings = async () => {
   }
 };
 
+// ===== 数据更新检查（all_strategies.json 手动更新） =====
+// 页面加载会自动整表导入一次；页面长时间开着时数据会停在旧快照，
+// 这里提供「检查更新」（只读一次文件比较 lastUpdated / 网格条数）和「手动更新」（确认有新数据后导入）。
+const dataUpdateState = ref('idle') // idle | checking | available | updating | latest
+const dataUpdateInfo = ref(null)
+
+const formatSnapshotTime = (ts) => {
+  if (!ts) return '未知'
+  const d = new Date(ts)
+  if (Number.isNaN(d.getTime())) return String(ts)
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+const dataUpdateTitle = computed(() => {
+  const remote = dataUpdateInfo.value?.remote
+  const local = dataUpdateInfo.value?.local
+  switch (dataUpdateState.value) {
+    case 'checking':
+      return '正在检查数据更新...'
+    case 'updating':
+      return '正在导入新数据...'
+    case 'available':
+      return `发现新数据（更新于 ${formatSnapshotTime(remote?.lastUpdated)}，网格 ${local?.gridCount ?? '?'} → ${remote?.gridCount ?? '?'} 条），点击导入`
+    case 'latest':
+      return `数据已是最新（更新于 ${formatSnapshotTime(remote?.lastUpdated)}，网格 ${remote?.gridCount ?? '?'} 条）`
+    default:
+      return '检查数据更新（all_strategies.json）'
+  }
+})
+
+const onDataUpdateClick = async () => {
+  if (dataUpdateState.value === 'available') {
+    await applyDataUpdate()
+    return
+  }
+  if (dataUpdateState.value === 'checking' || dataUpdateState.value === 'updating') return
+  dataUpdateState.value = 'checking'
+  try {
+    const res = await webdavImportService.checkForUpdate()
+    if (!res.ok) {
+      dataUpdateState.value = 'idle'
+      showToast('检查数据更新失败: ' + res.reason, 'error', 6000)
+      return
+    }
+    dataUpdateInfo.value = res
+    if (res.isNewer) {
+      dataUpdateState.value = 'available'
+      showToast(
+        `发现新数据（更新于 ${formatSnapshotTime(res.remote.lastUpdated)}）：`
+        + `网格 ${res.local?.gridCount ?? '?'} → ${res.remote.gridCount} 条，再点一次按钮导入`,
+        'info', 8000
+      )
+    } else {
+      dataUpdateState.value = 'latest'
+      showToast(`数据已是最新（更新于 ${formatSnapshotTime(res.remote.lastUpdated)}，网格 ${res.remote.gridCount} 条）`, 'success', 3000)
+    }
+  } catch (e) {
+    dataUpdateState.value = 'idle'
+    showToast('检查数据更新出错: ' + e.message, 'error', 6000)
+  }
+}
+
+const applyDataUpdate = async () => {
+  const remoteMeta = dataUpdateInfo.value?.remote
+  dataUpdateState.value = 'updating'
+  try {
+    // 走完整导入：all_strategies.json + 持仓 + 趋势，避免只更新网格导致净持仓/趋势缺失
+    const result = await webdavImportService.importFromWebDAV(true)
+    if (!result.success) {
+      dataUpdateState.value = 'available'
+      showToast('更新失败: ' + result.message, 'error', 8000)
+      return
+    }
+    dataUpdateInfo.value = { ...(dataUpdateInfo.value || {}), remote: remoteMeta, isNewer: false }
+    dataUpdateState.value = 'latest'
+    await loadStrategies()
+    refreshLastConditionSellPrice().catch((e) => console.warn('[数据更新] 刷新上次卖出价失败:', e))
+    showToast(
+      `数据已更新：${result.message}（快照 ${formatSnapshotTime(remoteMeta?.lastUpdated)}，网格 ${remoteMeta?.gridCount ?? '?'} 条）`,
+      'success', 4000
+    )
+  } catch (e) {
+    dataUpdateState.value = 'available'
+    showToast('更新数据出错: ' + e.message, 'error', 8000)
+  }
+}
+
 // 通过 MQTT 获取条件单和网格策略
-const fetchRemoteStrategies = async () => {
-  if (!mqttConditionService.connected) {
+const fetchRemoteStrategies = async () => {  if (!mqttConditionService.connected) {
     showToast('MQTT 未连接，无法获取策略数据', 'error');
     return;
   }
@@ -1881,6 +1992,36 @@ onMounted(async () => {
 
 .btn-secondary:hover {
   background-color: rgba(255,255,255,0.3);
+}
+
+/* 数据更新检查按钮：有新数据时高亮 + 右上角圆点，检查通过后转成对勾样式 */
+.update-check-btn {
+  position: relative;
+}
+
+.update-check-btn.is-latest {
+  color: #86efac;
+}
+
+.update-check-btn.is-latest:hover {
+  background-color: rgba(255,255,255,0.3);
+}
+
+.update-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background-color: #fbbf24;
+  box-shadow: 0 0 0 2px rgba(0,0,0,0.15);
+  animation: update-dot-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes update-dot-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
 
 .import-btn {

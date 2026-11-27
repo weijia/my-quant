@@ -4,6 +4,9 @@ import WEBDAV_PATHS from '../config/WebDAVPaths'
 import { attachGridsFromAllStrategies } from '../utils/gridMatch'
 import appConfigService from './AppConfigService.js'
 
+// 本地记录的数据快照标识（lastUpdated / 各策略条数），用于「检查更新」的比较基准
+const SNAPSHOT_META_KEY = 'myQuant:webdavSnapshotMeta'
+
 class DataConverter {
   static convertStockData(webdavData) {
     const convertedStrategies = []
@@ -457,6 +460,84 @@ class WebDAVImportService {
   isConfigured() {
     return !!this.webdavBaseUrl;
   }
+
+  // ========== 数据快照检查（手动更新入口） ==========
+  // all_strategies.json 是网格列（状态/区间/净持仓/容量字段等）的数据源。
+  // 页面加载时会整表导入一次，但页面长时间开着就会停留在旧快照；
+  // 这里提供「检查更新 → 手动更新」：先 GET 一次比较 lastUpdated / 条数，确认有新数据再导入。
+
+  /** 从 all_strategies.json 内容提炼用于比较的快照标识 */
+  buildSnapshotMeta(data) {
+    return {
+      lastUpdated: data?.lastUpdated || '',
+      gridCount: Array.isArray(data?.gridStrategies) ? data.gridStrategies.length : 0,
+      conditionalCount: Array.isArray(data?.conditionalStrategies) ? data.conditionalStrategies.length : 0,
+      advancedCount: Array.isArray(data?.advancedStrategies) ? data.advancedStrategies.length : 0,
+      checkedAt: new Date().toISOString()
+    }
+  }
+
+  readSnapshotMeta() {
+    try {
+      const raw = localStorage.getItem(SNAPSHOT_META_KEY)
+      return raw ? JSON.parse(raw) : null
+    } catch (e) {
+      return null
+    }
+  }
+
+  saveSnapshotMeta(meta) {
+    if (!meta) return
+    try {
+      localStorage.setItem(SNAPSHOT_META_KEY, JSON.stringify(meta))
+    } catch (e) {
+      console.warn('[WebDAV] 保存数据快照标识失败:', e.message)
+    }
+  }
+
+  /**
+   * 拉取 all_strategies.json 并返回内容 + 快照标识（带时间戳绕过缓存）
+   * @returns {Promise<{ok:boolean, data?:object, meta?:object, reason?:string}>}
+   */
+  async fetchSnapshotData() {
+    if (!this.isConfigured()) {
+      return { ok: false, reason: 'WebDAV 未配置' }
+    }
+    const url = this.webdavBaseUrl + 'all_strategies.json?_t=' + Date.now()
+    try {
+      const response = await request(url, {
+        method: 'GET',
+        headers: {
+          'Accept': 'application/json',
+          'Cache-Control': 'no-cache, no-store, must-revalidate',
+          'Pragma': 'no-cache',
+          ...this.getAuthHeaders()
+        }
+      })
+      if (!response.ok) {
+        return { ok: false, reason: `HTTP ${response.status}` }
+      }
+      const data = await response.json()
+      return { ok: true, data, meta: this.buildSnapshotMeta(data) }
+    } catch (error) {
+      return { ok: false, reason: error.message }
+    }
+  }
+
+  /**
+   * 检查数据是否有更新：比较远端 lastUpdated 与本地记录（同时看网格条数变化）
+   * @returns {Promise<{ok:boolean, isNewer?:boolean, remote?:object, local?:object, reason?:string}>}
+   */
+  async checkForUpdate() {
+    const fetched = await this.fetchSnapshotData()
+    if (!fetched.ok) return { ok: false, reason: fetched.reason }
+    const local = this.readSnapshotMeta()
+    const remote = fetched.meta
+    const isNewer = !local
+      || local.lastUpdated !== remote.lastUpdated
+      || local.gridCount !== remote.gridCount
+    return { ok: true, isNewer, remote, local }
+  }
   
   async fetchFromWebDAV(filename = 'all_strategies.json') {
     if (!this.isConfigured()) {
@@ -464,8 +545,8 @@ class WebDAVImportService {
       return null
     }
 
-    const url = this.webdavBaseUrl + filename
-    
+    // 带时间戳绕过浏览器缓存，避免「手动更新」仍拿到旧的 all_strategies.json
+    const url = this.webdavBaseUrl + filename + '?_t=' + Date.now()    
     try {
       console.log('正在获取 WebDAV 数据:', url)
       const response = await request(url, {
@@ -778,6 +859,11 @@ class WebDAVImportService {
       }
 
       const result = await this.importFromData(webdavData, clearBeforeImport)
+
+      // 记录本次导入的数据快照标识，供「检查更新」比较
+      if (result.success) {
+        this.saveSnapshotMeta(this.buildSnapshotMeta(webdavData))
+      }
       
       // 如果获取到了 MQTT 配置，附加到结果中
       if (mqttConfig) {
