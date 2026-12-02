@@ -55,9 +55,11 @@
       <span 
         class="trend-icon" 
         :class="getTrendIconClass(localTrend)"
-        @click="showTrendTip = !showTrendTip"
+        @mouseenter="openTrendTip($event)"
+        @mousemove="moveTrendTip"
+        @mouseleave="closeTrendTip"
+        @click="openTrendTip($event)"
       >{{ getTrendIcon(localTrend) }}</span>
-      <span v-if="showTrendTip" class="trend-tip" @click.stop="showTrendTip = false">{{ getTrendTooltip(localTrend) }}</span>
     </td>
     
     <td v-if="visibleColumns.includes('positionBias')" class="position-bias-cell">
@@ -92,7 +94,7 @@
         v-if="trendUpdatedAt" 
         class="trend-timestamp"
         :class="getTrendAgeClass(trendUpdatedAt)"
-        :title="'趋势更新时间: ' + new Date(trendUpdatedAt).toLocaleString('zh-CN')"
+        :title="trendTimestampTitle"
       >{{ formatTrendTimestamp(trendUpdatedAt) }}</span>
       </div>
     </td>
@@ -611,6 +613,16 @@
       :style="gridTipStyle"
     >{{ gridTipText }}</div>
   </Teleport>
+
+  <!-- 「势」列 tooltip：趋势方向 / 来源 / 更新时间 / 已持续时长（Teleport 到 body，避免被表格滚动容器裁剪） -->
+  <Teleport to="body">
+    <div
+      v-if="trendTipVisible"
+      ref="trendTipEl"
+      class="trend-detail-tip"
+      :style="trendTipStyle"
+    >{{ trendTooltipText }}</div>
+  </Teleport>
 </template>
 
 <script setup>
@@ -1060,6 +1072,34 @@ const hideGridTip = () => {
   gridTipVisible.value = false
 }
 
+// 「势」列 tooltip：跟随鼠标的 fixed 定位弹层（与网格详情弹层同一套避让逻辑）
+const moveTrendTip = (e) => {
+  const offset = 14
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const el = trendTipEl.value
+  const tw = el ? el.offsetWidth : 240
+  const th = el ? el.offsetHeight : 110
+  let left = e.clientX + offset
+  let top = e.clientY + offset
+  if (left + tw > vw) left = e.clientX - offset - tw
+  if (top + th > vh) top = e.clientY - offset - th
+  if (left < 4) left = 4
+  if (top < 4) top = 4
+  trendTipStyle.value = { left: left + 'px', top: top + 'px' }
+}
+
+const openTrendTip = (e) => {
+  trendTipVisible.value = true
+  moveTrendTip(e)
+  // 首次渲染后用真实尺寸再定位一次，避免底部/右侧超出视口
+  nextTick(() => moveTrendTip(e))
+}
+
+const closeTrendTip = () => {
+  trendTipVisible.value = false
+}
+
 // 远程下跌条件单（下跌减仓）
 const remoteDecreaseData = computed(() => {
   const stock = props.strategy.stockCode;
@@ -1144,7 +1184,10 @@ const localTrend = ref(props.strategy.trendJudgment || 'unset')
 const sendingBuy = ref(false)
 const sendingSell = ref(false)
 const sendingBoth = ref(false)
-const showTrendTip = ref(false)
+// 「势」列 tooltip（fixed 定位，跟随鼠标，避免被表格 overflow 裁剪）
+const trendTipVisible = ref(false)
+const trendTipStyle = ref({ left: '0px', top: '0px' })
+const trendTipEl = ref(null)
 const showAdxTip = ref(false)
 
 // 高级快捷下单设置
@@ -1962,6 +2005,80 @@ const trendUpdatedAt = computed(() =>
   props.strategy.autoTrendJudgmentUpdatedAt || props.strategy.trendJudgmentUpdatedAt || null
 )
 
+// ===== 「势」列 tooltip：趋势方向 + 来源 + 更新时间 + 已持续时长 =====
+// trendUpdatedAt 记录的是该趋势被写入的时间，可近似当作这一轮趋势的起点，
+// 所以 now - trendUpdatedAt 就是趋势已持续时长（与「自动生成趋势」列的「X天前」口径一致）。
+const trendStartMs = computed(() => {
+  const raw = trendUpdatedAt.value
+  if (!raw) return null
+  const ms = new Date(raw).getTime()
+  return Number.isNaN(ms) ? null : ms
+})
+
+// 趋势来源：自动趋势的时间戳存在即视为自动，否则回退手动判断
+const trendSourceLabel = computed(() => {
+  if (props.strategy.autoTrendJudgmentUpdatedAt) return '自动趋势'
+  if (props.strategy.trendJudgmentUpdatedAt) return '手动判断'
+  return ''
+})
+
+const trendUpdatedAtFull = computed(() => {
+  if (!trendStartMs.value) return ''
+  return new Date(trendStartMs.value).toLocaleString('zh-CN', { hour12: false })
+})
+
+// 已持续时长：1 小时内按分钟，2 天内按小时，更久按 X天Y小时
+const formatElapsedSince = (ms) => {
+  if (ms == null) return ''
+  const diff = Math.max(0, now.value - ms)
+  const minute = 60 * 1000
+  const hour = 60 * minute
+  const day = 24 * hour
+  if (diff < hour) return `${Math.max(1, Math.round(diff / minute))}分钟`
+  if (diff < 2 * day) {
+    const h = Math.floor(diff / hour)
+    const m = Math.floor((diff % hour) / minute)
+    return m > 0 ? `${h}小时${m}分` : `${h}小时`
+  }
+  const d = Math.floor(diff / day)
+  const h = Math.floor((diff % day) / hour)
+  return h > 0 ? `${d}天${h}小时` : `${d}天`
+}
+
+// 波动率字段在趋势文件里是小数（0.021），展示时转成百分比
+const formatVolatility = (value) => {
+  if (value == null || value === '') return ''
+  const num = Number(value)
+  if (!Number.isFinite(num)) return ''
+  const pct = Math.abs(num) <= 1 ? num * 100 : num
+  return `${pct.toFixed(2)}%`
+}
+
+const trendTooltipText = computed(() => {
+  const trendLabel = getTrendTooltip(localTrend.value)
+  const lines = [`趋势: ${trendLabel}（${trendSourceLabel.value || '无来源信息'}）`]
+  if (trendStartMs.value) {
+    lines.push(`更新时间: ${trendUpdatedAtFull.value}（${formatTrendTimestamp(trendUpdatedAt.value)}）`)
+    lines.push(`已持续: ${formatElapsedSince(trendStartMs.value)}`)
+  } else {
+    lines.push('更新时间: 未记录（趋势文件未提供时间戳）')
+    lines.push('已持续: 未知')
+  }
+  if (props.strategy.adx != null) {
+    lines.push(`ADX: ${Number(props.strategy.adx).toFixed(1)}（${getAdxHint(props.strategy.adx)}）`)
+  }
+  const vol5 = formatVolatility(props.strategy.volatility5d)
+  if (vol5) lines.push(`5日波动率: ${vol5}`)
+  return lines.join('\n')
+})
+
+// 「自动生成趋势」列时间戳的 title：补充已持续时长
+const trendTimestampTitle = computed(() => {
+  const base = `趋势更新时间: ${trendUpdatedAtFull.value || trendUpdatedAt.value || '未知'}`
+  const elapsed = formatElapsedSince(trendStartMs.value)
+  return elapsed ? `${base}（已持续 ${elapsed}）` : base
+})
+
 // ADX 趋势强度分级（依据 my-data 文档 trendStrengthMetrics.adx）
 // <20 震荡, 20–25 趋势初现, 25–50 强趋势, >50 极强趋势
 const getAdxHint = (adx) => {
@@ -2554,9 +2671,10 @@ const getTrendClass = (trend) => {
 .trend-icon {
   font-size: 14px;
   font-weight: bold;
-  cursor: pointer;
+  cursor: help;
 }
 
+/* ADX 等单元格共用的绝对定位小提示（「势」列已改用下面的 .trend-detail-tip） */
 .trend-tip {
   position: absolute;
   top: 100%;
@@ -2572,6 +2690,23 @@ const getTrendClass = (trend) => {
   z-index: 100;
   cursor: pointer;
   pointer-events: auto;
+}
+
+/* 「势」列 tooltip（Teleport 到 body，fixed 定位，跟着鼠标走；多行明细） */
+.trend-detail-tip {
+  position: fixed;
+  z-index: 9999;
+  max-width: 260px;
+  background-color: rgba(0, 0, 0, 0.9);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1.6;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+  white-space: pre-line;
+  pointer-events: none;
 }
 
 /* 网格详情悬浮提示（Teleport 到 body，fixed 定位避免被表格裁剪） */
